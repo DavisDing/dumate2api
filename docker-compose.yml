@@ -2,14 +2,12 @@
 # 管理端查网关状态硬编码 127.0.0.1（src/admin/routes/*），不能拆成两个服务。
 services:
   dumate2api:
-    build: .
-    image: dumate2api:latest
+    image: ghcr.io/davisding/dumate2api:latest
     container_name: dumate2api
     restart: unless-stopped
     ports:
-      # 默认只绑宿主回环。要局域网/公网访问，改映射地址或上反向代理——
-      # 鉴权强制开启，但凭证只在本机数据卷里，暴露面越小越好。
-      - "127.0.0.1:9080:9080"   # 网关：OpenAI / Anthropic / Google
+      # 仅允许可信网络访问网关，客户端使用管理端签发的 API Key。
+      - "9080:9080"   # 网关：OpenAI / Anthropic / Google
       - "127.0.0.1:9081:9081"   # 管理端网页控制台
       # TRAE 授权回调是回环 127.0.0.1:18080，默认不映射：宿主 18080 常被
       # 本机其它实例占用，映射会直接让 compose up 失败。浏览器与 Docker
