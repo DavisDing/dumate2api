@@ -108,6 +108,7 @@ jobs:
           done
           exec /bin/sh /usr/local/bin/dumate2api-entrypoint.sh
           INIT
+          sed -i '/^ENTRYPOINT /d' Dockerfile
           cat >> Dockerfile <<'DOCKER'
 
           USER root
@@ -127,8 +128,8 @@ jobs:
             for i in {1..30}; do
               if docker exec -u node smoke wget -qO /dev/null http://127.0.0.1:9080/health &&
                  docker exec -u node smoke wget -qO /dev/null http://127.0.0.1:9081/; then
-                docker top smoke -eo uid,comm | awk '$2=="node" {n++; if ($1!=1000) bad++} END {exit !(n>=2 && !bad)}'
-                docker exec -u node smoke sh -ec '
+                docker top smoke -eo uid,comm,pid | awk '$2=="node" {n++; if ($1!=1000) bad++} END {exit !(n>=2 && !bad)}'
+                docker exec -u node smoke sh -exc '
                   test -s /app/data/admin-users.json
                   test -w /app/data/logs/old
                   test "$(stat -c %u /etc/passwd)" = 0
