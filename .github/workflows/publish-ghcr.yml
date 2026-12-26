@@ -54,7 +54,7 @@ jobs:
           FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
-          if [[ "$FORCE" != true ]] &&
+          if [[ "$GITHUB_EVENT_NAME" != push && "$FORCE" != true ]] &&
              docker buildx imagetools inspect --raw "$IMAGE:$TAG" > version.json &&
              docker buildx imagetools inspect --raw "$IMAGE:latest" > latest.json &&
              test -s version.json && cmp -s version.json latest.json; then
@@ -83,18 +83,77 @@ jobs:
           fi
           # The static Vite bundle is identical for both targets.
           sed -i 's/^FROM node:22-alpine AS web-build$/FROM --platform=$BUILDPLATFORM node:22-alpine AS web-build/' Dockerfile
-          docker buildx build --platform linux/amd64 --load -t dumate-smoke .
-          docker run -d --name smoke -e DUMATE_AUTOSTART=off dumate-smoke
-          trap 'docker rm -f smoke >/dev/null' EXIT
-          for i in {1..30}; do
-            if docker exec smoke wget -qO /dev/null http://127.0.0.1:9080/health &&
-               docker exec smoke wget -qO /dev/null http://127.0.0.1:9081/; then
-              exit 0
+          # Wrap the upstream supervisor so future releases keep their shutdown behavior.
+          cat > docker/nas-init.sh <<'INIT'
+          #!/bin/sh
+          set -eu
+          data=/app/data
+          if [ -L "$data" ] || [ -L "$data/logs" ]; then
+            echo "Refusing symbolic link for data or logs" >&2
+            exit 1
+          fi
+          if [ "$(id -u)" = 0 ]; then
+            # Migrate old root-owned files too. Never follow links or cross filesystems.
+            mkdir -p "$data/logs"
+            find "$data" -xdev \( -type d -o -type f -links 1 \) ! -user node -exec chown -h node:node {} +
+            exec su-exec node:node /bin/sh "$0"
+          fi
+          mkdir -p "$data/logs"
+          for dir in "$data" "$data/logs"; do
+            if ! probe=$(mktemp "$dir/.startup.XXXXXX"); then
+              echo "Cannot write $dir as UID $(id -u). Check mount permissions and ACLs." >&2
+              exit 1
             fi
-            sleep 2
+            rm "$probe"
           done
-          echo "::error::Gateway or admin did not become ready"
-          exit 1
+          exec /bin/sh /usr/local/bin/dumate2api-entrypoint.sh
+          INIT
+          cat >> Dockerfile <<'DOCKER'
+
+          USER root
+          RUN apk add --no-cache su-exec && apk info -v su-exec
+          COPY docker/nas-init.sh /usr/local/bin/nas-init.sh
+          ENTRYPOINT ["/bin/sh", "/usr/local/bin/nas-init.sh"]
+          DOCKER
+          docker buildx build --platform linux/amd64 --load -t dumate-smoke .
+          data=$(mktemp -d)
+          sudo chown 0:0 "$data"
+          sudo mkdir "$data/logs"
+          sudo touch "$data/logs/old"
+          sudo ln -s /etc/passwd "$data/link-test"
+          trap 'docker rm -f smoke >/dev/null 2>&1 || true' EXIT
+          smoke_test() {
+            docker run -d --name smoke -v "$data:/app/data" -e DUMATE_AUTOSTART=off "$@" dumate-smoke
+            for i in {1..30}; do
+              if docker exec -u node smoke wget -qO /dev/null http://127.0.0.1:9080/health &&
+                 docker exec -u node smoke wget -qO /dev/null http://127.0.0.1:9081/; then
+                docker top smoke -eo uid,comm | awk '$2=="node" {n++; if ($1!=1000) bad++} END {exit !(n>=2 && !bad)}'
+                docker exec -u node smoke sh -ec '
+                  test -s /app/data/admin-users.json
+                  test -w /app/data/logs/old
+                  test "$(stat -c %u /etc/passwd)" = 0
+                  test "$(stat -c %u /proc/1)" = 1000'
+                docker stop smoke >/dev/null
+                docker rm smoke >/dev/null
+                return 0
+              fi
+              sleep 2
+            done
+            echo "::error::Gateway or admin did not become ready"
+            return 1
+          }
+          smoke_test
+          sudo cp "$data/admin-users.json" "$RUNNER_TEMP/users.before"
+          sudo chown 0:0 "$data/admin-users.json"
+          smoke_test --user 0:0
+          sudo cmp "$RUNNER_TEMP/users.before" "$data/admin-users.json"
+          smoke_test --user 1000:1000
+          if timeout 20 docker run --rm --read-only -v "$data:/app/data:ro" dumate-smoke; then
+            echo "::error::Read-only data must fail startup"
+            exit 1
+          else
+            test "$?" = 1
+          fi
 
       - name: Build upstream Dockerfile and publish both platforms
         if: steps.check.outputs.skip != 'true'
