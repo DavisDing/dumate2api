@@ -1,0 +1,86 @@
+name: Publish upstream release to GHCR
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even when both tags already match
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-ghcr.yml']
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-ghcr
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'DavisDing/dumate2api' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      IMAGE: ghcr.io/davisding/dumate2api
+      UPSTREAM: wearetheone777/dumate2api
+    steps:
+      - name: Resolve latest stable upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq '.tag_name')
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unexpected release format"; exit 1; }
+          sha=$(gh api "repos/$UPSTREAM/commits/$tag" --jq '.sha')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "Building from $tag ($sha)"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "SHA=$sha" >> "$GITHUB_ENV"
+
+      - name: Authenticate to GHCR
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Check published manifests
+        id: check
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [[ "$FORCE" != true ]] &&
+             docker buildx imagetools inspect --raw "$IMAGE:$TAG" > version.json &&
+             docker buildx imagetools inspect --raw "$IMAGE:latest" > latest.json &&
+             test -s version.json && cmp -s version.json latest.json; then
+            echo "Already published $TAG" >> "$GITHUB_STEP_SUMMARY"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-qemu-action@v3
+        if: steps.check.outputs.skip != 'true'
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+        if: steps.check.outputs.skip != 'true'
+
+      - name: Build upstream Dockerfile and publish both platforms
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SHA" \
+            --label "org.opencontainers.image.version=$TAG" \
+            --tag "$IMAGE:$TAG" --tag "$IMAGE:latest" --push \
+            "https://github.com/$UPSTREAM.git#$SHA"
+          docker buildx imagetools inspect --raw "$IMAGE:$TAG" > version.json
+          docker buildx imagetools inspect --raw "$IMAGE:latest" > latest.json
+          cmp version.json latest.json
+          jq -e '([.manifests[].platform | select(.os=="linux") | .architecture] | contains(["amd64","arm64"]))' version.json
+          echo "Published $IMAGE:$TAG and latest from $UPSTREAM@$SHA" >> "$GITHUB_STEP_SUMMARY"
