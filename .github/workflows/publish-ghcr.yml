@@ -69,6 +69,33 @@ jobs:
       - uses: docker/setup-buildx-action@v3
         if: steps.check.outputs.skip != 'true'
 
+      - name: Prepare release and smoke test before publishing
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          mkdir source
+          curl -fsSL --retry 3 "https://codeload.github.com/$UPSTREAM/tar.gz/$SHA" | tar -xz --strip-components=1 -C source
+          cd source
+          # v2.5.0 needs the shared channel definitions during both build and runtime.
+          if [[ -f channels.def.json ]]; then
+            sed -i '/^COPY web\/ \.\//a COPY channels.def.json /channels.def.json
+            /^COPY src\/ src\//a COPY channels.def.json /app/channels.def.json' Dockerfile
+          fi
+          # The static Vite bundle is identical for both targets.
+          sed -i 's/^FROM node:22-alpine AS web-build$/FROM --platform=$BUILDPLATFORM node:22-alpine AS web-build/' Dockerfile
+          docker buildx build --platform linux/amd64 --load -t dumate-smoke .
+          docker run -d --name smoke -e DUMATE_AUTOSTART=off dumate-smoke
+          trap 'docker rm -f smoke >/dev/null' EXIT
+          for i in {1..30}; do
+            if docker exec smoke wget -qO /dev/null http://127.0.0.1:9080/health &&
+               docker exec smoke wget -qO /dev/null http://127.0.0.1:9081/; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Gateway or admin did not become ready"
+          exit 1
+
       - name: Build upstream Dockerfile and publish both platforms
         if: steps.check.outputs.skip != 'true'
         run: |
@@ -78,7 +105,7 @@ jobs:
             --label "org.opencontainers.image.revision=$SHA" \
             --label "org.opencontainers.image.version=$TAG" \
             --tag "$IMAGE:$TAG" --tag "$IMAGE:latest" --push \
-            "https://github.com/$UPSTREAM.git#$SHA"
+            ./source
           docker buildx imagetools inspect --raw "$IMAGE:$TAG" > version.json
           docker buildx imagetools inspect --raw "$IMAGE:latest" > latest.json
           cmp version.json latest.json
